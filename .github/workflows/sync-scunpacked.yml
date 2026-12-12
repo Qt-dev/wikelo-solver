@@ -1,8 +1,6 @@
 name: Sync SCUnpacked Wikelo data
 
 on:
-  schedule:
-    - cron: "30 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -33,3 +31,12 @@ jobs:
           test -n "$WIKELO_IMPORT_SECRET"
           test -n "$WIKELO_SYNC_ORIGIN"
           node scripts/post-signed-import.mjs "$WIKELO_SYNC_ORIGIN/api/internal/imports/wikelo" "$RUNNER_TEMP/wikelo-import.json"
+      - name: Report successful import to Healthchecks
+        env:
+          HEALTHCHECK_URL: ${{ secrets.SCUNPACKED_HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo '::warning::SCUNPACKED_HEALTHCHECK_URL is missing; completion monitoring is inactive.'
+            exit 0
+          fi
+          curl --fail --silent --output /dev/null --proto '=https' --max-time 10 --retry 2 "$HEALTHCHECK_URL"
