@@ -1,11 +1,10 @@
 name: Refresh UEX prices
 
 on:
-  schedule:
-    - cron: "15 */6 * * *"
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   refresh:
@@ -27,3 +26,12 @@ jobs:
           test -n "$WIKELO_IMPORT_SECRET"
           test -n "$WIKELO_SYNC_ORIGIN"
           npx tsx scripts/sync-uex-prices.ts "$WIKELO_SYNC_ORIGIN"
+      - name: Report successful refresh to Healthchecks
+        env:
+          HEALTHCHECK_URL: ${{ secrets.UEX_HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo '::warning::UEX_HEALTHCHECK_URL is missing; completion monitoring is inactive.'
+            exit 0
+          fi
+          curl --fail --silent --output /dev/null --proto '=https' --max-time 10 --retry 2 "$HEALTHCHECK_URL"
