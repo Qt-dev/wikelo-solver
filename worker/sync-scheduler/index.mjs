@@ -21,7 +21,7 @@ export default {
           "X-GitHub-Api-Version": "2026-03-10",
         },
         body: JSON.stringify({ ref: "master" }),
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(15_000),
       },
     );
