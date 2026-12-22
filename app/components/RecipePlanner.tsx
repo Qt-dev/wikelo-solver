@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ComponentAllocation, RecipeDto, RecipesResponse, RecipeTodosResponse, SessionResponse } from "../../lib/contracts/api";
+import { resolvePlan } from "../../lib/saved-plan";
+import type { ComponentAllocation, RecipeDto, RecipesResponse, RecipeTodoDto, RecipeTodosResponse, SessionResponse } from "../../lib/contracts/api";
 
 type SortKey = "price" | "granted" | "needed" | "name";
 type ReadinessFilter = "all" | "ready" | "needed";
@@ -77,9 +78,21 @@ function parseTodos(payload: unknown): TodoMap {
   }
   return result;
 }
-function readLocalTodos() {
-  try { return parseTodos(JSON.parse(window.localStorage.getItem(LOCAL_TODOS_KEY) ?? "[]")); } catch { return {}; }
+const SAVED_PLAN_KEY = "wikelo-solver:todos:v2";
+
+function readLocalTodos(data: RecipesResponse): RecipeTodoDto[] {
+  try {
+    const saved = window.localStorage.getItem(SAVED_PLAN_KEY);
+    const entries = JSON.parse(saved ?? window.localStorage.getItem(LOCAL_TODOS_KEY) ?? "[]");
+    const valid = parseTodos(entries);
+    const plan = resolvePlan(data, entries.filter((entry: RecipeTodoDto) => valid[entry?.recipeId]));
+    if (entries.length) {
+      try { window.localStorage.setItem(SAVED_PLAN_KEY, JSON.stringify(plan)); } catch { /* Keep original entries. */ }
+    }
+    return plan;
+  } catch { return []; }
 }
+
 function defaultAllocations(recipes: RecipeDto[]) {
   const result: AllocationMap = {};
   for (const recipe of recipes) for (const component of recipe.components) result[component.itemId] = component.allocation;
@@ -101,6 +114,7 @@ export default function RecipePlanner() {
   const [viewMode, setViewMode] = useState<ViewMode>("table");
   const [searchVisible, setSearchVisible] = useState(true);
   const [showNotForRelease, setShowNotForRelease] = useState(false);
+  const [savedNames, setSavedNames] = useState<Record<string, string | undefined>>({});
   const [todos, setTodos] = useState<TodoMap>({});
   const [todoOpen, setTodoOpen] = useState(false);
   const [todoQuantity, setTodoQuantity] = useState(1);
@@ -134,7 +148,11 @@ export default function RecipePlanner() {
     setData(nextData);
     setSession(nextSession);
     setAllocations({ ...defaultAllocations(nextData.recipes), ...(nextSession.user ? saved : readLocalAllocations()) });
-    setTodos(nextSession.user && todoResult.status === "fulfilled" ? parseTodos(todoResult.value) : readLocalTodos());
+    const plan = nextSession.user
+      ? resolvePlan(nextData, todoResult.status === "fulfilled" ? todoResult.value.todos : [])
+      : readLocalTodos(nextData);
+    setSavedNames(Object.fromEntries(plan.map(entry => [entry.recipeId, entry.name])));
+    setTodos(parseTodos(plan));
     const requestedRecipeId = new URL(window.location.href).searchParams.get("recipe");
     const requestedRecipe = requestedRecipeId && nextData.recipes.some((recipe) => recipe.id === requestedRecipeId)
       ? requestedRecipeId
@@ -209,6 +227,7 @@ export default function RecipePlanner() {
   const selectedRecipe = recipes.find((recipe) => recipe.id === selectedId)
     ?? recipes.find((recipe) => showNotForRelease || !recipe.notForRelease) ?? null;
   const selectedSummary = selectedRecipe ? summaryFor(selectedRecipe) : null;
+  const unavailable = Object.keys(todos).filter(id => !recipes.some(recipe => recipe.id === id));
   const todoSummary = useMemo(() => {
     const entries = recipes.flatMap((recipe) => todos[recipe.id] ? [{ recipe, quantity: todos[recipe.id] }] : []);
     const materials = new Map<string, AggregateMaterial>();
@@ -290,7 +309,9 @@ export default function RecipePlanner() {
     if (!session.user) {
       try {
         const next = { ...todos }; if (nextQuantity) next[recipeId] = nextQuantity; else delete next[recipeId];
-        window.localStorage.setItem(LOCAL_TODOS_KEY, JSON.stringify(Object.entries(next).map(([id, value]) => ({ recipeId: id, quantity: value }))));
+        if (!data) throw Error("Recipes are still loading");
+        const entries = Object.entries(next).map(([id, value]) => ({ recipeId: id, quantity: value, name: savedNames[id] }));
+        window.localStorage.setItem(SAVED_PLAN_KEY, JSON.stringify(resolvePlan(data, entries)));
         setNotice("To-do list saved on this device. Sign in to sync it across devices.");
       } catch {
         setTodos((current) => { const next = { ...current }; if (previous) next[recipeId] = previous; else delete next[recipeId]; return next; });
@@ -346,7 +367,9 @@ export default function RecipePlanner() {
       if (!response.ok) throw new Error("Logout failed");
       setSession({ user: null });
       setAllocations({ ...defaultAllocations(recipes), ...readLocalAllocations() });
-      setTodos(readLocalTodos());
+      const plan = data ? readLocalTodos(data) : [];
+      setSavedNames(Object.fromEntries(plan.map(entry => [entry.recipeId, entry.name])));
+      setTodos(parseTodos(plan));
       setNotice("Signed out. Inventory changes now stay on this device.");
     } catch { setSaveError("Could not sign out. Please try again."); }
     finally { setLoggingOut(false); }
@@ -364,7 +387,14 @@ export default function RecipePlanner() {
       {todoOpen && <div className="todo-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setTodoOpen(false); }}>
         <aside className="todo-drawer" role="dialog" aria-modal="true" aria-labelledby="todo-title">
           <header><div><p className="eyebrow">Full completion plan</p><h2 id="todo-title">To-do list</h2></div><button type="button" className="todo-close" onClick={() => setTodoOpen(false)} aria-label="Close to-do list">×</button></header>
-          {todoSummary.entries.length === 0 ? <div className="todo-empty"><span aria-hidden="true">◇</span><h3>No recipes queued</h3><p>Open a recipe and add one or more completions to build a combined material plan.</p><button type="button" onClick={() => setTodoOpen(false)}>Browse recipes</button></div> : <>
+          {unavailable.length > 0 && <section className="todo-section">
+            <h3>Unavailable</h3>
+            {unavailable.map(id => <div className="todo-section-heading" key={id}>
+              <span>{savedNames[id] ?? "Unknown recipe"} × {todos[id]}</span>
+              <button type="button" disabled={pendingTodos.has(id)} onClick={() => updateTodo(id, 0)}>Remove</button>
+            </div>)}
+          </section>}
+          {unavailable.length > 0 && !todoSummary.entries.length ? <p>Unavailable recipes are excluded from totals.</p> : todoSummary.entries.length === 0 ? <div className="todo-empty"><span aria-hidden="true">◇</span><h3>No recipes queued</h3><p>Open a recipe and add one or more completions to build a combined material plan.</p><button type="button" onClick={() => setTodoOpen(false)}>Browse recipes</button></div> : <>
             <section className="todo-stat-grid" aria-label="To-do totals"><div><span>Completions</span><strong>{todoSummary.totalCompletions}</strong><small>{todoSummary.entries.length} unique recipes</small></div><div><span>Ready now</span><strong>{todoSummary.readiness}%</strong><small>{todoSummary.ownedTotal}/{todoSummary.totalRequired} owned</small></div><div><span>To farm</span><strong>{todoSummary.farmingUnits}</strong><small>units still to gather</small></div><div><span>To source</span><strong>{todoSummary.missingUnits}</strong><small>{todoSummary.materials.filter((item) => item.needed > 0).length} item types</small></div><div><span>Estimated purchases</span><strong>{formatAuec(todoSummary.valueAuec)}</strong><small>aUEC{todoSummary.unpricedItems ? ` + ${todoSummary.unpricedItems} unpriced` : ""}</small></div><div><span>Reputation</span><strong>+{todoSummary.reputationGranted}</strong><small>{todoSummary.reputationNeeded} required to unlock all</small></div></section>
             <section className="todo-section"><div className="todo-section-heading"><div><h3>Queued recipes</h3><p>Change the number of completions at any time.</p></div></div><div className="todo-recipes">{todoSummary.entries.map(({ recipe, quantity }) => <article key={recipe.id}><div><strong>{recipe.name}</strong><small>{recipe.outputs.map((output) => `${output.quantity * quantity}× ${output.name}`).join(" · ")}</small></div><label><span>Qty</span><input key={`${recipe.id}-${quantity}`} type="number" min="1" max="99" defaultValue={quantity} disabled={pendingTodos.has(recipe.id)} onBlur={(event) => void updateTodo(recipe.id, Number(event.target.value))} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label><button type="button" onClick={() => { setTodoOpen(false); chooseRecipe(recipe.id); }}>Open</button><button type="button" className="remove" disabled={pendingTodos.has(recipe.id)} onClick={() => void updateTodo(recipe.id, 0)}>Remove</button></article>)}</div></section>
             <section className="todo-section"><div className="todo-section-heading"><div><h3>Combined materials</h3><p>Inventory is applied once across every queued recipe.</p></div><span>{todoSummary.farmingUnits} to farm · {todoSummary.missingUnits} to source</span></div><div className="todo-materials">{todoSummary.materials.map((material) => <article className={material.needed ? "missing" : material.farmable ? "farming" : "ready"} key={material.itemId}><div><strong>{material.name}</strong><small>{material.required} required</small></div><dl><div><dt>Owned</dt><dd>{material.owned}</dd></div><div><dt>To farm</dt><dd>{material.farmable}</dd></div><div><dt>To source</dt><dd>{material.needed}</dd></div></dl><div className="todo-material-cost"><strong>{material.unitPriceAuec === null && material.needed ? "Price missing" : `${formatAuec(material.costAuec)} aUEC`}</strong>{material.uexMarketplaceUrl && <a href={material.uexMarketplaceUrl} target="_blank" rel="noreferrer">UEX listing</a>}</div></article>)}</div></section>
@@ -376,8 +406,8 @@ export default function RecipePlanner() {
       <section className="hero" aria-labelledby="page-title">
         <div><p className="eyebrow">Wikelo reward planner</p><h1 id="page-title">Pick a reward.<br /><i>Plan every material.</i></h1><p className="hero-copy">Choose a Wikelo recipe, separate what you already own from what you can farm, and see exactly what remains to source.</p></div>
         <div className="plan-snapshot" aria-label="Completion plan summary">
-          <div><span>Your completion plan</span><strong>{todoSummary.totalCompletions > 0 ? `${todoSummary.totalCompletions} completion${todoSummary.totalCompletions === 1 ? "" : "s"} queued` : "Nothing queued yet"}</strong><p>{todoSummary.totalCompletions > 0 ? `${todoSummary.ownedTotal} owned · ${todoSummary.farmingUnits} to farm · ${todoSummary.missingUnits} to source` : "Add one or more recipes to combine their requirements and track the full run."}</p></div>
-          {todoSummary.totalCompletions > 0 ? <><div className="progress-track" aria-hidden="true"><span style={{ width: `${todoSummary.readiness}%` }} /></div><button type="button" onClick={() => setTodoOpen(true)}>Open full plan</button></> : <button type="button" onClick={() => document.getElementById("planner")?.scrollIntoView({ behavior: "smooth", block: "start" })}>{loading ? "Loading recipes…" : `Browse ${recipes.length} recipes`}</button>}
+          <div><span>Your completion plan</span><strong>{todoSummary.totalCompletions > 0 ? `${todoSummary.totalCompletions} completion${todoSummary.totalCompletions === 1 ? "" : "s"} queued` : unavailable.length ? "Unavailable recipes" : "Nothing queued yet"}</strong><p>{todoSummary.totalCompletions > 0 ? `${todoSummary.ownedTotal} owned · ${todoSummary.farmingUnits} to farm · ${todoSummary.missingUnits} to source` : "Add one or more recipes to combine their requirements and track the full run."}</p></div>
+          {todoSummary.totalCompletions > 0 ? <><div className="progress-track" aria-hidden="true"><span style={{ width: `${todoSummary.readiness}%` }} /></div><button type="button" onClick={() => setTodoOpen(true)}>Open full plan</button></> : unavailable.length ? <button type="button" onClick={() => setTodoOpen(true)}>Open full plan</button> : <button type="button" onClick={() => document.getElementById("planner")?.scrollIntoView({ behavior: "smooth", block: "start" })}>{loading ? "Loading recipes…" : `Browse ${recipes.length} recipes`}</button>}
         </div>
       </section>
       {(notice || saveError) && <div className={`notice-bar ${saveError ? "error" : ""}`} role={saveError ? "alert" : "status"}>{saveError ?? notice}</div>}

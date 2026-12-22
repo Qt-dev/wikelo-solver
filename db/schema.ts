@@ -317,3 +317,24 @@ export const userRecipeTodos = sqliteTable(
     check("user_recipe_todos_quantity_check", sql`${table.quantity} between 1 and 99`),
   ],
 );
+
+export const savedRecipes = sqliteTable("saved_recipes", {
+  userId: text("user_id").notNull().references(() => users.id, {onDelete:"cascade"}),
+  gameRecipeId: text("game_recipe_id").notNull(),
+  name: text("name").notNull(),
+  quantity: integer("quantity").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, table => [primaryKey({columns:[table.userId,table.gameRecipeId]})]);
+
+export const recipeAliases = sqliteTable("recipe_aliases", {
+  recipeId: text("recipe_id").primaryKey(),
+  gameRecipeId: text("game_recipe_id").notNull(),
+  name: text("name").notNull(),
+});
+
+export const snapshotChecks = sqliteTable("snapshot_checks", {
+  runId: text("run_id").primaryKey().references(() => importRuns.id),
+  expectedPatch: text("expected_patch"),
+  build: text("build").notNull(),
+  evidence: text("evidence").notNull(),
+});
