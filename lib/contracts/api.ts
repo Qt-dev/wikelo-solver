@@ -49,6 +49,8 @@ export type PriceSettingsResponse = {
 };
 
 export type RecipeTodoDto = {
+  name?: string;
+  gameRecipeId?: string;
   recipeId: string;
   quantity: number;
   updatedAt?: string;
@@ -63,11 +65,14 @@ export type RecipeOutputDto = {
   externalUrl: string | null;
 };
 
+export type RecipeTodoAlias = {recipeId: string; gameRecipeId: string; name: string};
+
 export type RecipeTodosResponse = {
   todos: RecipeTodoDto[];
 };
 
 export type RecipeDto = {
+  gameRecipeId?: string;
   id: string;
   name: string;
   category: string;
@@ -82,6 +87,7 @@ export type RecipeDto = {
 };
 
 export type RecipesResponse = {
+  aliases?: RecipeTodoAlias[];
   patch: PatchSummary | null;
   recipes: RecipeDto[];
   freshness: { recipesStale: boolean; pricesStale: boolean; latestPriceAt: string | null };
@@ -94,6 +100,7 @@ export type SessionResponse = {
 };
 
 export type NormalizedImportV1 = {
+  selection?: import("../server/snapshot-policy").Decision;
   schema: "wikelo-normalized-v1" | "wikelo-normalized-v2";
   patch: {
     version: string;

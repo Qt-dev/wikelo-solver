@@ -3,6 +3,10 @@ name: Sync SCUnpacked Wikelo data
 on:
   workflow_dispatch:
 
+concurrency:
+  group: wikelo-snapshot
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -12,17 +16,25 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Sparse checkout of SCUnpacked contracts
+      - name: Read active build
+        env:
+          WIKELO_IMPORT_SECRET: ${{ secrets.WIKELO_IMPORT_SECRET }}
+          WIKELO_SYNC_ORIGIN: ${{ vars.WIKELO_SYNC_ORIGIN }}
         run: |
-          git clone --depth=1 --filter=blob:none --sparse https://github.com/StarCitizenWiki/scunpacked-data.git "$RUNNER_TEMP/scunpacked-data"
-          git -C "$RUNNER_TEMP/scunpacked-data" sparse-checkout set contracts
-      - name: Generate normalized Wikelo snapshot
-        run: npx tsx scripts/generate-scunpacked-import.ts --contracts-dir "$RUNNER_TEMP/scunpacked-data/contracts" --output "$RUNNER_TEMP/wikelo-import.json"
+          echo '{"context":"wikelo"}' > "$RUNNER_TEMP/request.json"
+          node scripts/post-signed-import.mjs "$WIKELO_SYNC_ORIGIN/api/internal/imports/wikelo" "$RUNNER_TEMP/request.json" > "$RUNNER_TEMP/active.json"
+      - name: Select newest eligible LIVE export
+        run: |
+          trap 'cat "$RUNNER_TEMP/report.txt" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          node --import tsx scripts/select-wikelo.ts "$RUNNER_TEMP/active.json" "$RUNNER_TEMP/wikelo-import.json" 2>&1 | tee "$RUNNER_TEMP/report.txt"
+        shell: bash
       - name: Submit signed snapshot
         env:
           WIKELO_IMPORT_SECRET: ${{ secrets.WIKELO_IMPORT_SECRET }}

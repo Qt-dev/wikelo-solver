@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, ne } from "drizzle-orm";
 import { getDb } from "@/db";
-import { gamePatches, importRuns, itemMappings, items, priceRefreshRuns, priceSnapshots, recipeComponents, recipeOutputs, recipes, userComponentPreferences, userPriceSettings } from "@/db/schema";
+import { recipeAliases, gamePatches, importRuns, itemMappings, items, priceRefreshRuns, priceSnapshots, recipeComponents, recipeOutputs, recipes, userComponentPreferences, userPriceSettings } from "@/db/schema";
 import type { ComponentPreferenceStatus, RecipeComponentDto, RecipeDto, RecipesResponse } from "@/lib/contracts/api";
 import { currentSession } from "@/lib/server/auth";
 import { errorResponse, HttpError } from "@/lib/server/http";
@@ -147,6 +147,7 @@ export async function GET(request: Request) {
         });
       return {
         id: recipe.id,
+        gameRecipeId: recipe.gameRecipeId,
         name: recipe.name,
         category: recipe.category,
         output: outputs[0],
@@ -164,6 +165,7 @@ export async function GET(request: Request) {
     const response: RecipesResponse = {
       patch: { id: patch.id, version: patch.version, channel: patch.channel, extractedAt: patch.lastCheckedAt, importedAt: patch.importedAt },
       recipes: payloadRecipes,
+      aliases: await db.select().from(recipeAliases),
       freshness: {
         recipesStale: now - Date.parse(patch.extractedAt) > RECIPE_STALE_MS,
         pricesStale: !latestPriceAt || now - Date.parse(latestPriceAt) > PRICE_STALE_MS,

@@ -1,16 +1,55 @@
-import { and, eq, ne } from "drizzle-orm";
+import { count, and, eq, ne } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { getDb } from "@/db";
-import { gamePatches, importRuns, itemMappings, items, recipeComponents, recipeOutputs, recipes } from "@/db/schema";
+import { snapshotChecks, savedRecipes, gamePatches, importRuns, itemMappings, items, recipeComponents, recipeOutputs, recipes } from "@/db/schema";
 import type { NormalizedImportV1 } from "@/lib/contracts/api";
 import type { VerifiedImport } from "./import-security";
 import { stableId } from "./crypto";
 import { HttpError } from "./http";
 import { normalizeItemName } from "./normalized-import";
+import { choose, digestOf, sources, type Baseline } from "./snapshot-policy";
+
+export async function activeSnapshot(): Promise<Baseline | null> {
+  const db = getDb();
+  const [row] = await db.select({
+    id: gamePatches.id, build: gamePatches.build, digest: gamePatches.sourceHash, count: count(recipes.id),
+  }).from(gamePatches).leftJoin(recipes, eq(recipes.patchId, gamePatches.id))
+    .where(eq(gamePatches.activationState, "active")).groupBy(gamePatches.id);
+  return row ?? null;
+}
+
+async function validateSelection(document: NormalizedImportV1, active: Baseline | null) {
+  const {selection, patch, recipes} = document;
+  if (active && Number(patch.build) < Number(active.build)) {
+    throw new HttpError(409, "Older game build", "stale_patch");
+  }
+  if (!selection) {
+    if (sources.some(source => source === patch.source)) throw new HttpError(400, "Missing selection", "missing_selection");
+    return;
+  }
+  const {evidence, expected} = selection;
+  if (expected !== (active?.id ?? null) && active?.digest !== patch.sourceHash) throw new HttpError(409, "Active patch changed", "stale_patch");
+  if (!Array.isArray(evidence) || new Set(evidence.map(item => item.source)).size !== evidence.length ||
+      evidence.some(item => !sources.includes(item.source) || !/^\d{1,12}$/.test(item.build)
+        || !/^[a-f0-9]{40}$/.test(item.revision))) {
+    throw new HttpError(400, "Invalid source evidence", "invalid_selection");
+  }
+  const digest = await digestOf(document);
+  const counts = new Map(evidence.map(item => [item.digest ?? "", item.count ?? 0]));
+  counts.set(digest, recipes.length);
+  const winner = choose(evidence, active, counts);
+  if (!winner || patch.channel !== "LIVE" || winner.source !== patch.source || winner.build !== patch.build ||
+      winner.version !== patch.version || winner.digest !== digest || patch.sourceHash !== digest ||
+      winner.revision !== patch.sourceRevision || patch.sourceUrl !== "https://github.com/" + winner.source + "/commit/" + winner.revision) {
+    throw new HttpError(400, "Snapshot failed selection rules", "invalid_selection");
+  }
+}
 
 export async function importWikeloSnapshot(document: NormalizedImportV1, verified: VerifiedImport) {
   const db = getDb();
   const now = new Date().toISOString();
+  const active = await activeSnapshot();
+  await validateSelection(document, active);
   const runId = await stableId("imp", verified.requestId);
   try {
     await db.insert(importRuns).values({
@@ -28,31 +67,31 @@ export async function importWikeloSnapshot(document: NormalizedImportV1, verifie
   }
 
   const sourceHash = document.patch.sourceHash.toLowerCase();
-  const existing = await db.select({ id: gamePatches.id, state: gamePatches.activationState })
-    .from(gamePatches).where(eq(gamePatches.sourceHash, sourceHash)).limit(1);
-  const sameBodyImport = existing[0]
-    ? await db.select({ id: importRuns.id }).from(importRuns).where(and(
-      eq(importRuns.sourceHash, sourceHash),
-      eq(importRuns.bodyHash, verified.bodyHash),
-      ne(importRuns.id, runId),
-      ne(importRuns.status, "processing"),
-    )).limit(1)
-    : [];
-  if (existing[0] && existing[0].state !== "staging" && sameBodyImport[0]) {
-    await db.update(gamePatches).set({
-      source: document.patch.source ?? "game-client",
-      sourceRevision: document.patch.sourceRevision ?? null,
-      sourceUrl: document.patch.sourceUrl ?? null,
-      lastCheckedAt: now,
-    }).where(eq(gamePatches.id, existing[0].id));
-    await db.update(importRuns).set({ status: "idempotent", patchId: existing[0].id, completedAt: now }).where(eq(importRuns.id, runId));
-    return { runId, patchId: existing[0].id, status: "idempotent" as const };
-  }
-
-  const patchId = existing[0]?.id ?? await stableId("pat", sourceHash);
   try {
-    await db.update(importRuns).set({ patchId }).where(eq(importRuns.id, runId));
-
+    const existing = await db.select({ id: gamePatches.id, state: gamePatches.activationState })
+      .from(gamePatches).where(eq(gamePatches.sourceHash, sourceHash)).limit(1);
+    const sameBodyImport = existing[0] && !document.selection
+      ? await db.select({ id: importRuns.id }).from(importRuns).where(and(
+        eq(importRuns.sourceHash, sourceHash),
+        eq(importRuns.bodyHash, verified.bodyHash),
+        ne(importRuns.id, runId),
+        eq(importRuns.status, "completed"),
+      )).limit(1)
+      : [];
+    const patchId = existing[0]?.id ?? await stableId("pat", sourceHash);
+    const guard = db.insert(snapshotChecks).values({
+      runId, expectedPatch: active?.id ?? null, build: document.patch.build,
+      evidence: JSON.stringify(document.selection?.evidence ?? []),
+    });
+    if (existing[0]?.state === "active" && (document.selection || sameBodyImport[0])) {
+      await db.batch([
+        guard,
+        db.update(gamePatches).set({lastCheckedAt: now}).where(eq(gamePatches.id, patchId)),
+        db.update(importRuns).set({status:"idempotent", patchId, completedAt:now}).where(eq(importRuns.id,runId)),
+      ]);
+      return {runId, patchId, status:"idempotent" as const};
+    }
+    const snapshotStatements: BatchItem<"sqlite">[] = [guard];
     const allItemInputs = document.recipes.flatMap((recipe) => [
       ...(recipe.outputs?.length ? recipe.outputs : [recipe.output])
         .filter((output): output is typeof output & { gameItemId: string } => Boolean(output.gameItemId))
@@ -64,7 +103,7 @@ export async function importWikeloSnapshot(document: NormalizedImportV1, verifie
     for (const item of uniqueItems.values()) {
       const itemId = await stableId("itm", item.gameItemId);
       itemIds.set(item.gameItemId, itemId);
-      await db.insert(items).values({
+      snapshotStatements.push(db.insert(items).values({
         id: itemId,
         gameItemId: item.gameItemId,
         name: item.name,
@@ -74,13 +113,13 @@ export async function importWikeloSnapshot(document: NormalizedImportV1, verifie
       }).onConflictDoUpdate({
         target: items.id,
         set: { name: item.name, normalizedName: normalizeItemName(item.name), category: item.category, updatedAt: now },
-      });
-      await db.insert(itemMappings).values({ itemId, status: "missing", updatedAt: now }).onConflictDoNothing();
+      }));
+      snapshotStatements.push(db.insert(itemMappings).values({ itemId, status: "missing", updatedAt: now }).onConflictDoNothing());
     }
 
     // Replace the recipe snapshot and activation state in one atomic D1 batch.
     // Readers therefore see either the old complete snapshot or the new one.
-    const snapshotStatements: BatchItem<"sqlite">[] = existing[0]
+    const patchStatements: BatchItem<"sqlite">[] = existing[0]
       ? [
         db.delete(recipes).where(eq(recipes.patchId, patchId)),
         db.update(gamePatches).set({
@@ -111,7 +150,10 @@ export async function importWikeloSnapshot(document: NormalizedImportV1, verifie
         activationState: "staging",
       })];
 
+    snapshotStatements.push(...patchStatements);
     for (const recipe of document.recipes) {
+      snapshotStatements.push(db.update(savedRecipes).set({name:recipe.name})
+        .where(eq(savedRecipes.gameRecipeId,recipe.gameRecipeId)));
       const recipeId = await stableId("rcp", `${patchId}:${recipe.gameRecipeId}`);
       const outputs = recipe.outputs?.length ? recipe.outputs : [recipe.output];
       const primaryOutput = outputs[0];
